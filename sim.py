@@ -3,6 +3,8 @@ import moderngl
 import numpy as np
 import sys
 import time
+import os
+from PIL import Image
 
 # --- Setup Window and GPU Context ---
 pygame.init()
@@ -38,9 +40,18 @@ uniform vec3 camTarget;
 uniform float mass;
 uniform float hasJets;
 uniform float showStars;
+uniform sampler2D skybox;
 
-#define MAX_STEPS 200
-#define STEP_SIZE 0.15
+#define MAX_STEPS 400
+#define STEP_SIZE 0.18
+#define PI 3.14159265359
+
+// Convert a direction vector to equirectangular (lat-long) UVs for the 360 sky texture
+vec2 dirToEquirect(vec3 dir) {
+    float u = atan(dir.z, dir.x) / (2.0 * PI) + 0.5;
+    float v = acos(clamp(dir.y, -1.0, 1.0)) / PI;
+    return vec2(u, v);
+}
 
 // Noise function
 float hash(vec3 p) {
@@ -84,7 +95,7 @@ void main() {
     for(int i = 0; i < MAX_STEPS; i++) {
         float r2 = dot(rayPos, rayPos);
         float r = sqrt(r2);
-        if (r < 2.0 * mass || r > 25.0) break;
+        if (r < 2.0 * mass || r > 40.0) break;
         
         vec3 gravity = -normalize(rayPos) * (mass / r2);
         rayDir = normalize(rayDir + gravity * STEP_SIZE);
@@ -114,12 +125,15 @@ void main() {
     }
     
     float final_r = length(rayPos);
-    if (final_r > 24.9 && showStars > 0.5) {
-        vec3 p = normalize(rayDir) * 300.0;
-        float starVal = fract(sin(dot(p, vec3(12.9898, 78.233, 45.164))) * 43758.5453);
-        float starPower = pow(starVal, 150.0) * 2.5;
-        vec3 starColor = mix(vec3(0.6, 0.8, 1.0), vec3(1.0, 0.9, 0.7), fract(starVal * 10.0));
-        color += starColor * starPower * transmittance;
+    if (final_r > 39.9 && showStars > 0.5) {
+        // Sample the 360 sky texture using the ray's FINAL direction, which was
+        // progressively bent by the gravity term in the loop above. This is what
+        // produces gravitational lensing: straight-line pixels on screen map to
+        // curved sky directions near the black hole, warping/duplicating stars
+        // and creating an Einstein-ring-like halo around the photon sphere.
+        vec2 skyUV = dirToEquirect(normalize(rayDir));
+        vec3 skyColor = texture(skybox, skyUV).rgb;
+        color += skyColor * transmittance;
     }
     
     color = color / (1.0 + color);
@@ -128,12 +142,109 @@ void main() {
 }
 """
 
+# --- Procedural 360 (equirectangular) Universe Skybox ---
+# Deep-field style: near-black background, small colorful smudged galaxies,
+# a scatter of fine pinpoint stars, and a handful of bright "hero" stars with
+# 8-point diffraction spikes (JWST deep-field look). Cached to disk so it's
+# only generated once.
+def generate_skybox(width=2048, height=1024, seed=42,
+                     num_stars=8000, num_galaxies=260, num_bright_stars=45):
+    rng = np.random.default_rng(seed)
+
+    # Deep black background with only a whisper of grain (no big nebula wash)
+    haze = rng.random((height, width)).astype(np.float32) * 0.015
+    img = np.stack([haze * 0.9, haze * 0.95, haze * 1.15], axis=-1)
+
+    def stamp(cx, cy, rx, ry, angle, color, amp):
+        """Add a rotated elongated gaussian blob, computed only over its
+        local bounding box (not the whole image) and wrapped horizontally
+        so it tiles seamlessly at the longitude seam."""
+        pad = int(max(rx, ry) * 4) + 2
+        x0, x1 = int(cx - pad), int(cx + pad)
+        y0, y1 = max(0, int(cy - pad)), min(height, int(cy + pad))
+        if y0 >= y1 or x1 <= x0:
+            return
+        xs = np.arange(x0, x1)
+        ys = np.arange(y0, y1)
+        xx, yy = np.meshgrid(xs, ys)
+        dx, dy = xx - cx, yy - cy
+        ca, sa = np.cos(angle), np.sin(angle)
+        u = dx * ca + dy * sa
+        v = -dx * sa + dy * ca
+        d2 = (u / rx) ** 2 + (v / ry) ** 2
+        glow = np.exp(-d2 * 0.5) * amp
+        xw = xx % width
+        img[yy, xw, 0] += glow * color[0]
+        img[yy, xw, 1] += glow * color[1]
+        img[yy, xw, 2] += glow * color[2]
+
+    # --- Distant lensed galaxies: small colored elliptical smudges ---
+    galaxy_colors = [
+        (0.90, 0.55, 0.25), (0.85, 0.40, 0.20), (0.90, 0.75, 0.50),
+        (0.55, 0.65, 0.90), (0.95, 0.90, 0.80), (0.75, 0.55, 0.75),
+    ]
+    for _ in range(num_galaxies):
+        cx, cy = rng.uniform(0, width), rng.uniform(0, height)
+        rx = rng.uniform(2.5, 10.0)
+        ry = rx * rng.uniform(0.35, 1.0)  # some stretched, like lensed arcs
+        angle = rng.uniform(0, np.pi)
+        color = np.array(galaxy_colors[rng.integers(len(galaxy_colors))]) * rng.uniform(0.6, 1.0)
+        amp = rng.uniform(0.18, 0.5)
+        stamp(cx, cy, rx, ry, angle, color, amp)
+
+    # --- Fine pinpoint stars (the bulk of the field) ---
+    sx = rng.integers(0, width, num_stars)
+    sy = rng.integers(0, height, num_stars)
+    sb = rng.power(2.0, num_stars)
+    st = rng.random(num_stars)
+    for i in range(num_stars):
+        x, y, b, t = sx[i], sy[i], sb[i], st[i]
+        col = np.array([0.85 + 0.10 * t, 0.85 + 0.05 * t, 0.95 - 0.15 * t]) * b * 1.6
+        img[y, x] += col
+        if b > 0.6:
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                xx_, yy_ = (x + dx) % width, min(max(y + dy, 0), height - 1)
+                img[yy_, xx_] += col * 0.3
+
+    # --- Bright hero stars with 8-point diffraction spikes ---
+    bx = rng.uniform(0, width, num_bright_stars)
+    by = rng.uniform(0, height, num_bright_stars)
+    for i in range(num_bright_stars):
+        cx, cy = bx[i], by[i]
+        core_r = rng.uniform(1.6, 3.0)
+        spike_len = rng.uniform(18, 55)
+        color = (np.array([0.85, 0.9, 1.0]) if rng.random() > 0.3 else np.array([1.0, 0.85, 0.6]))
+        stamp(cx, cy, core_r * 2.2, core_r * 2.2, 0.0, color, 1.4)   # soft halo
+        stamp(cx, cy, core_r, core_r, 0.0, color, 2.2)               # bright core
+        stamp(cx, cy, spike_len, 0.6, 0.0, color, 0.9)                # + spike (horiz)
+        stamp(cx, cy, spike_len, 0.6, np.pi / 2, color, 0.9)          # + spike (vert)
+        stamp(cx, cy, spike_len * 0.55, 0.4, np.pi / 4, color, 0.5)   # x spike
+        stamp(cx, cy, spike_len * 0.55, 0.4, -np.pi / 4, color, 0.5)  # x spike
+
+    img = np.clip(img, 0.0, 1.0)
+    img = np.power(img, 1.0 / 1.9)
+    return (img * 255).astype(np.uint8)
+
+
+skybox_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skybox_360.png")
+if not os.path.exists(skybox_path):
+    print("Generating procedural 360 universe skybox (one-time)...")
+    Image.fromarray(generate_skybox(), mode="RGB").save(skybox_path)
+
+skybox_img = Image.open(skybox_path).convert("RGB").transpose(Image.FLIP_TOP_BOTTOM)
+skybox_texture = ctx.texture(skybox_img.size, 3, skybox_img.tobytes())
+skybox_texture.build_mipmaps()
+skybox_texture.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
+skybox_texture.repeat_x = True   # wraps around azimuth (longitude)
+skybox_texture.repeat_y = False  # clamps at poles (latitude)
+
 # --- Build Screen Geometry ---
 quad = ctx.buffer(np.array([-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0], dtype='f4'))
 program = ctx.program(vertex_shader=vertex_shader, fragment_shader=fragment_shader)
 vao = ctx.simple_vertex_array(program, quad, 'in_vert')
 
 program['resolution'].value = (WIDTH, HEIGHT)
+program['skybox'].value = 0  # bound to texture unit 0
 
 def update_camera():
     global cam_radius, cam_theta, cam_phi
@@ -172,7 +283,7 @@ while running:
             elif event.button == 4: # Scroll Up
                 cam_radius = max(6.0, cam_radius - 1.0)
             elif event.button == 5: # Scroll Down
-                cam_radius = min(35.0, cam_radius + 1.0)
+                cam_radius = min(28.0, cam_radius + 1.0)
                 
         elif event.type == pygame.MOUSEBUTTONUP:
             if event.button == 1:
@@ -205,6 +316,7 @@ while running:
 
     # Render Frame
     ctx.clear()
+    skybox_texture.use(location=0)
     vao.render(moderngl.TRIANGLE_STRIP)
     pygame.display.flip()
     
