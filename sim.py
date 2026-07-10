@@ -9,19 +9,19 @@ from PIL import Image
 # --- Setup Window and GPU Context ---
 pygame.init()
 WIDTH, HEIGHT = 1000, 800
-# Added the RESIZABLE flag here
 flags = pygame.OPENGL | pygame.DOUBLEBUF | pygame.RESIZABLE
 pygame.display.set_mode((WIDTH, HEIGHT), flags)
-pygame.display.set_caption("Ultimate 3D Relativistic Black Hole")
+pygame.display.set_caption("Cinematic Kerr Black Hole Simulation")
 ctx = moderngl.create_context()
 
 # --- Physics & Camera State ---
 cam_radius = 12.0
-cam_theta = 0.25  # Elevation angle
-cam_phi = 0.0    # Azimuth angle
+cam_theta = 0.25
+cam_phi = 0.0
 black_hole_mass = 1.0
-jets_active = 1.0  # 1.0 is on, 0.0 is off
-stars_active = 1.0 # 1.0 is on, 0.0 is off
+black_hole_spin = 0.85 # High spin for frame-dragging effects
+jets_active = 1.0
+stars_active = 1.0
 is_fullscreen = False
 
 # --- Shader Code ---
@@ -41,22 +41,31 @@ uniform float time;
 uniform vec3 camPos;
 uniform vec3 camTarget;
 uniform float mass;
+uniform float spin;
 uniform float hasJets;
 uniform float showStars;
 uniform sampler2D skybox;
 
-#define MAX_STEPS 400
-#define STEP_SIZE 0.18
+#define MAX_STEPS 500
+#define BASE_STEP_SIZE 0.05
 #define PI 3.14159265359
 
-// Convert a direction vector to equirectangular (lat-long) UVs
+// ACES Filmic Tonemapping Curve (Industry Standard)
+vec3 ACESFilm(vec3 x) {
+    float a = 2.51;
+    float b = 0.03;
+    float c = 2.43;
+    float d = 0.59;
+    float e = 0.14;
+    return clamp((x*(a*x+b))/(x*(c*x+d)+e), 0.0, 1.0);
+}
+
 vec2 dirToEquirect(vec3 dir) {
     float u = atan(dir.z, dir.x) / (2.0 * PI) + 0.5;
     float v = acos(clamp(dir.y, -1.0, 1.0)) / PI;
     return vec2(u, v);
 }
 
-// Noise functions for volumetric gas
 float hash(vec3 p) {
     p = fract(p * 0.3183099 + 0.1);
     p *= 17.0;
@@ -73,27 +82,26 @@ float noise(vec3 x) {
                    mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z);
 }
 
-// Maps a normalized temperature (0.0 to 1.0) to a realistic Blackbody RGB color
 vec3 temperatureToColor(float temp) {
     vec3 color = vec3(0.0);
     if (temp < 0.25) {
-        color = mix(vec3(0.05, 0.0, 0.0), vec3(0.8, 0.2, 0.0), temp / 0.25);
+        color = mix(vec3(0.01, 0.0, 0.0), vec3(0.8, 0.15, 0.0), temp / 0.25);
     } else if (temp < 0.6) {
-        color = mix(vec3(0.8, 0.2, 0.0), vec3(1.0, 0.8, 0.2), (temp - 0.25) / 0.35);
+        color = mix(vec3(0.8, 0.15, 0.0), vec3(1.0, 0.6, 0.1), (temp - 0.25) / 0.35);
     } else if (temp < 0.9) {
-        color = mix(vec3(1.0, 0.8, 0.2), vec3(1.0, 1.0, 1.0), (temp - 0.6) / 0.3);
+        color = mix(vec3(1.0, 0.6, 0.1), vec3(1.0, 0.9, 0.8), (temp - 0.6) / 0.3);
     } else {
-        color = mix(vec3(1.0, 1.0, 1.0), vec3(0.5, 0.75, 1.0), (temp - 0.9) / 0.1);
+        color = mix(vec3(1.0, 0.9, 0.8), vec3(0.6, 0.8, 1.0), (temp - 0.9) / 0.1);
     }
     return color;
 }
 
-float diskDensity(vec3 p) {
+float diskDensity(vec3 p, float horizon) {
     float r = length(p.xz);
-    if (r < 1.9 * mass || r > 12.0 * mass) return 0.0;
+    if (r < horizon || r > 14.0 * mass) return 0.0;
     
-    // Flaring disk: Gas gets thicker further out, pinched near the black hole
-    float max_h = 0.12 * r; 
+    // Pinch disk inward, thicken outer edges
+    float max_h = 0.15 * r * smoothstep(horizon, horizon * 2.0, r); 
     float h = abs(p.y);
     if (h > max_h) return 0.0;
     
@@ -101,11 +109,10 @@ float diskDensity(vec3 p) {
     vec3 rotP = vec3(r * cos(angle), p.y, r * sin(angle));
     float n = noise(rotP * 2.5);
     
-    // Smooth falloffs
     float vertical = smoothstep(max_h, 0.0, h);
-    float radial = smoothstep(12.0 * mass, 7.0 * mass, r) * smoothstep(1.9 * mass, 2.5 * mass, r);
+    float radial = smoothstep(14.0 * mass, 7.0 * mass, r) * smoothstep(horizon, horizon * 1.5, r);
     
-    return vertical * radial * (n * 0.8 + 0.2);
+    return vertical * radial * (n * 0.9 + 0.1);
 }
 
 void main() {
@@ -119,61 +126,103 @@ void main() {
     vec3 color = vec3(0.0);
     float transmittance = 1.0;
     
-    // Dithering
-    float dither = hash(rayDir * 100.0 + vec3(time)) * STEP_SIZE;
+    // Kerr Metric dynamically shrinks the event horizon based on spin
+    float horizon = mass * (1.0 + sqrt(1.0 - spin*spin));
+    
+    // Dithering for smooth volumetric gas
+    float currentStep = BASE_STEP_SIZE;
+    float dither = hash(rayDir * 100.0 + vec3(time)) * currentStep;
     rayPos += rayDir * dither;
+    
+    // Accumulate glowing photon sphere energy
+    float photonSphereGlow = 0.0;
     
     for(int i = 0; i < MAX_STEPS; i++) {
         float r2 = dot(rayPos, rayPos);
         float r = sqrt(r2);
         
-        if (r < 2.0 * mass || r > 40.0) break;
+        // Break if ray falls into the event horizon or escapes far away
+        if (r < horizon || r > 45.0 || transmittance < 0.01) break;
         
+        // ADAPTIVE STEPPING: Take bigger steps far away, tiny steps near the black hole
+        currentStep = BASE_STEP_SIZE * clamp(r * 0.25, 0.5, 5.0);
+        
+        // KERR METRIC PHYSICS (Gravity + Frame Dragging)
         vec3 gravity = -normalize(rayPos) * (mass / r2);
-        rayDir = normalize(rayDir + gravity * STEP_SIZE);
+        vec3 spinAxis = vec3(0.0, 1.0, 0.0);
+        vec3 frameDrag = cross(spinAxis, normalize(rayPos)) * (spin * mass / (r2 * r));
         
-        float density = diskDensity(rayPos);
+        // Bend the ray
+        rayDir = normalize(rayDir + (gravity + frameDrag) * currentStep);
+        
+        // Photon sphere logic (light trapped in orbit)
+        if (r > 1.4 * mass && r < 1.6 * mass) {
+            photonSphereGlow += 0.02 * currentStep;
+        }
+        
+        float density = diskDensity(rayPos, horizon);
         if (density > 0.0) {
             float r_xz = length(rayPos.xz);
             vec3 tangent = normalize(vec3(-rayPos.z, 0.0, rayPos.x));
             
-            float vel = sqrt(mass / r_xz) * 0.85; 
+            // Gas moves faster closer to the hole
+            float vel = sqrt(mass / r_xz) * 0.9; 
             float doppler = 1.0 + dot(rayDir, tangent) * vel * 2.5;
             
-            float tempNorm = clamp(1.0 - (r_xz - 2.0 * mass) / (7.2 * mass), 0.0, 1.0);
-            tempNorm = pow(tempNorm, 1.5); 
+            float tempNorm = clamp(1.0 - (r_xz - horizon) / (8.0 * mass), 0.0, 1.0);
+            tempNorm = pow(tempNorm, 1.8); 
             
             float apparentTemp = clamp(tempNorm * doppler, 0.0, 1.0);
             
-            vec3 emitColor = temperatureToColor(apparentTemp) * density * 3.5;
-            emitColor *= pow(max(doppler, 0.1), 3.5);
+            vec3 emitColor = temperatureToColor(apparentTemp) * density * 8.0;
             
-            color += emitColor * transmittance * STEP_SIZE;
-            transmittance *= (1.0 - density * STEP_SIZE * 1.5);
+            // Relativistic Beaming
+            emitColor *= pow(max(doppler, 0.1), 4.0);
+            
+            // Beer-Lambert Law for accurate volumetric self-shadowing
+            float absorption = exp(-density * currentStep * 4.5);
+            
+            color += emitColor * transmittance * currentStep;
+            transmittance *= absorption;
         }
         
+        // Polar Jets
         if (hasJets > 0.5) {
             float r_xz = length(rayPos.xz);
             float h = abs(rayPos.y);
-            if (h > 2.0 * mass && r_xz < h * 0.25) {
-                float jetDensity = smoothstep(h * 0.25, 0.0, r_xz) * (1.0 / (h * 0.5));
+            if (h > horizon && r_xz < h * 0.2) {
+                float jetDensity = smoothstep(h * 0.2, 0.0, r_xz) * (1.0 / (h * 0.5));
                 float pulse = 0.5 + 0.5 * sin(time * 8.0 - h * 3.0);
-                vec3 jetColor = vec3(0.4, 0.7, 1.0) * jetDensity * pulse * 2.5;
-                color += jetColor * transmittance * STEP_SIZE;
-                transmittance *= (1.0 - jetDensity * STEP_SIZE * 0.3);
+                vec3 jetColor = vec3(0.3, 0.6, 1.0) * jetDensity * pulse * 4.0;
+                
+                float absorption = exp(-jetDensity * currentStep * 1.5);
+                color += jetColor * transmittance * currentStep;
+                transmittance *= absorption;
             }
         }
-        rayPos += rayDir * STEP_SIZE;
+        
+        rayPos += rayDir * currentStep;
     }
     
+    // Add escaping light from the photon ring
+    color += vec3(1.0, 0.7, 0.4) * photonSphereGlow * transmittance;
+    
+    // Background Lensing
     float final_r = length(rayPos);
-    if (final_r > 39.9 && showStars > 0.5) {
+    if (final_r > 44.9 && showStars > 0.5) {
         vec2 skyUV = dirToEquirect(normalize(rayDir));
-        vec3 skyColor = texture(skybox, skyUV).rgb;
+        vec3 skyColor = texture(skybox, skyUV).rgb * 1.5; // Boost background
         color += skyColor * transmittance;
     }
     
-    color = color / (1.0 + color); 
+    // Post-Processing: ACES Tonemapping
+    color = ACESFilm(color);
+    
+    // Post-Processing: Cinematic Camera Vignette
+    float dist = length(uv);
+    color *= smoothstep(0.8, 0.35, dist);
+    
+    // Final Gamma
     color = pow(color, vec3(1.0 / 2.2));
     fragColor = vec4(color, 1.0);
 }
@@ -292,6 +341,7 @@ print("\n=== CONTROLS ===")
 print("Left Click + Drag : Rotate Camera")
 print("Mouse Wheel       : Zoom In / Out")
 print("Up / Down Arrows  : Increase / Decrease Mass")
+print("Right / Left      : Increase / Decrease Spin (Kerr Metric)")
 print("'J' Key           : Toggle Relativistic Jets")
 print("'S' Key           : Toggle Background Stars")
 print("'F' Key           : Toggle Fullscreen\n")
@@ -302,11 +352,9 @@ while running:
         if event.type == pygame.QUIT:
             running = False
             
-        # Catch window resizing events
         elif event.type == pygame.VIDEORESIZE:
             if not is_fullscreen:
                 WIDTH, HEIGHT = event.w, event.h
-                # Update ModernGL viewport and Shader uniform so it doesn't stretch
                 ctx.viewport = (0, 0, WIDTH, HEIGHT)
                 program['resolution'].value = (WIDTH, HEIGHT)
 
@@ -314,10 +362,10 @@ while running:
             if event.button == 1: 
                 is_dragging = True
                 last_mouse_pos = event.pos
-            elif event.button == 4: # Scroll Up
+            elif event.button == 4: 
                 cam_radius = max(6.0, cam_radius - 1.0)
-            elif event.button == 5: # Scroll Down
-                cam_radius = min(28.0, cam_radius + 1.0)
+            elif event.button == 5: 
+                cam_radius = min(35.0, cam_radius + 1.0)
                 
         elif event.type == pygame.MOUSEBUTTONUP:
             if event.button == 1:
@@ -333,19 +381,22 @@ while running:
                 
         elif event.type == pygame.KEYDOWN:
             if event.key == pygame.K_UP:
-                black_hole_mass = min(3.0, black_hole_mass + 0.1)
+                black_hole_mass = min(4.0, black_hole_mass + 0.1)
             elif event.key == pygame.K_DOWN:
                 black_hole_mass = max(0.2, black_hole_mass - 0.1)
+            elif event.key == pygame.K_RIGHT:
+                black_hole_spin = min(0.99, black_hole_spin + 0.05)
+                print(f"Spin: {black_hole_spin:.2f}")
+            elif event.key == pygame.K_LEFT:
+                black_hole_spin = max(0.0, black_hole_spin - 0.05)
+                print(f"Spin: {black_hole_spin:.2f}")
             elif event.key == pygame.K_j:
                 jets_active = 0.0 if jets_active == 1.0 else 1.0
             elif event.key == pygame.K_s:
                 stars_active = 0.0 if stars_active == 1.0 else 1.0
             elif event.key == pygame.K_f:
-                # Toggle fullscreen
                 is_fullscreen = not is_fullscreen
                 pygame.display.toggle_fullscreen()
-                
-                # Fetch the new native screen resolution after toggling
                 info = pygame.display.Info()
                 WIDTH, HEIGHT = info.current_w, info.current_h
                 ctx.viewport = (0, 0, WIDTH, HEIGHT)
@@ -355,6 +406,7 @@ while running:
     update_camera()
     program['time'].value = time.time() - start_time
     program['mass'].value = black_hole_mass
+    program['spin'].value = black_hole_spin
     program['hasJets'].value = jets_active
     program['showStars'].value = stars_active
 
