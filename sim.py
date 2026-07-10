@@ -9,17 +9,20 @@ from PIL import Image
 # --- Setup Window and GPU Context ---
 pygame.init()
 WIDTH, HEIGHT = 1000, 800
-pygame.display.set_mode((WIDTH, HEIGHT), pygame.OPENGL | pygame.DOUBLEBUF)
+# Added the RESIZABLE flag here
+flags = pygame.OPENGL | pygame.DOUBLEBUF | pygame.RESIZABLE
+pygame.display.set_mode((WIDTH, HEIGHT), flags)
 pygame.display.set_caption("Ultimate 3D Relativistic Black Hole")
 ctx = moderngl.create_context()
 
 # --- Physics & Camera State ---
 cam_radius = 12.0
-cam_theta = 0.2  # Elevation angle
+cam_theta = 0.25  # Elevation angle
 cam_phi = 0.0    # Azimuth angle
 black_hole_mass = 1.0
 jets_active = 1.0  # 1.0 is on, 0.0 is off
 stars_active = 1.0 # 1.0 is on, 0.0 is off
+is_fullscreen = False
 
 # --- Shader Code ---
 vertex_shader = """
@@ -46,14 +49,14 @@ uniform sampler2D skybox;
 #define STEP_SIZE 0.18
 #define PI 3.14159265359
 
-// Convert a direction vector to equirectangular (lat-long) UVs for the 360 sky texture
+// Convert a direction vector to equirectangular (lat-long) UVs
 vec2 dirToEquirect(vec3 dir) {
     float u = atan(dir.z, dir.x) / (2.0 * PI) + 0.5;
     float v = acos(clamp(dir.y, -1.0, 1.0)) / PI;
     return vec2(u, v);
 }
 
-// Noise function
+// Noise functions for volumetric gas
 float hash(vec3 p) {
     p = fract(p * 0.3183099 + 0.1);
     p *= 17.0;
@@ -70,15 +73,39 @@ float noise(vec3 x) {
                    mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z);
 }
 
+// Maps a normalized temperature (0.0 to 1.0) to a realistic Blackbody RGB color
+vec3 temperatureToColor(float temp) {
+    vec3 color = vec3(0.0);
+    if (temp < 0.25) {
+        color = mix(vec3(0.05, 0.0, 0.0), vec3(0.8, 0.2, 0.0), temp / 0.25);
+    } else if (temp < 0.6) {
+        color = mix(vec3(0.8, 0.2, 0.0), vec3(1.0, 0.8, 0.2), (temp - 0.25) / 0.35);
+    } else if (temp < 0.9) {
+        color = mix(vec3(1.0, 0.8, 0.2), vec3(1.0, 1.0, 1.0), (temp - 0.6) / 0.3);
+    } else {
+        color = mix(vec3(1.0, 1.0, 1.0), vec3(0.5, 0.75, 1.0), (temp - 0.9) / 0.1);
+    }
+    return color;
+}
+
 float diskDensity(vec3 p) {
     float r = length(p.xz);
-    if (r < 3.0 * mass || r > 10.0 * mass) return 0.0;
+    if (r < 1.9 * mass || r > 12.0 * mass) return 0.0;
+    
+    // Flaring disk: Gas gets thicker further out, pinched near the black hole
+    float max_h = 0.12 * r; 
     float h = abs(p.y);
-    if (h > 0.4) return 0.0;
+    if (h > max_h) return 0.0;
+    
     float angle = atan(p.z, p.x) - time * 1.5 * sqrt(mass / (r*r*r));
     vec3 rotP = vec3(r * cos(angle), p.y, r * sin(angle));
-    float n = noise(rotP * 3.0);
-    return smoothstep(0.4, 0.0, h) * smoothstep(10.0 * mass, 7.0 * mass, r) * smoothstep(3.0 * mass, 4.0 * mass, r) * n;
+    float n = noise(rotP * 2.5);
+    
+    // Smooth falloffs
+    float vertical = smoothstep(max_h, 0.0, h);
+    float radial = smoothstep(12.0 * mass, 7.0 * mass, r) * smoothstep(1.9 * mass, 2.5 * mass, r);
+    
+    return vertical * radial * (n * 0.8 + 0.2);
 }
 
 void main() {
@@ -92,9 +119,14 @@ void main() {
     vec3 color = vec3(0.0);
     float transmittance = 1.0;
     
+    // Dithering
+    float dither = hash(rayDir * 100.0 + vec3(time)) * STEP_SIZE;
+    rayPos += rayDir * dither;
+    
     for(int i = 0; i < MAX_STEPS; i++) {
         float r2 = dot(rayPos, rayPos);
         float r = sqrt(r2);
+        
         if (r < 2.0 * mass || r > 40.0) break;
         
         vec3 gravity = -normalize(rayPos) * (mass / r2);
@@ -102,12 +134,22 @@ void main() {
         
         float density = diskDensity(rayPos);
         if (density > 0.0) {
+            float r_xz = length(rayPos.xz);
             vec3 tangent = normalize(vec3(-rayPos.z, 0.0, rayPos.x));
-            float doppler = 1.0 + dot(rayDir, tangent) * 1.8;
-            vec3 emitColor = vec3(1.0, 0.5, 0.15) * density * 2.5;
-            emitColor *= pow(max(doppler, 0.1), 3.0);
+            
+            float vel = sqrt(mass / r_xz) * 0.85; 
+            float doppler = 1.0 + dot(rayDir, tangent) * vel * 2.5;
+            
+            float tempNorm = clamp(1.0 - (r_xz - 2.0 * mass) / (7.2 * mass), 0.0, 1.0);
+            tempNorm = pow(tempNorm, 1.5); 
+            
+            float apparentTemp = clamp(tempNorm * doppler, 0.0, 1.0);
+            
+            vec3 emitColor = temperatureToColor(apparentTemp) * density * 3.5;
+            emitColor *= pow(max(doppler, 0.1), 3.5);
+            
             color += emitColor * transmittance * STEP_SIZE;
-            transmittance *= (1.0 - density * STEP_SIZE);
+            transmittance *= (1.0 - density * STEP_SIZE * 1.5);
         }
         
         if (hasJets > 0.5) {
@@ -115,10 +157,10 @@ void main() {
             float h = abs(rayPos.y);
             if (h > 2.0 * mass && r_xz < h * 0.25) {
                 float jetDensity = smoothstep(h * 0.25, 0.0, r_xz) * (1.0 / (h * 0.5));
-                float pulse = 0.5 + 0.5 * sin(time * 5.0 - h * 2.0);
-                vec3 jetColor = vec3(0.2, 0.6, 1.0) * jetDensity * pulse * 3.0;
+                float pulse = 0.5 + 0.5 * sin(time * 8.0 - h * 3.0);
+                vec3 jetColor = vec3(0.4, 0.7, 1.0) * jetDensity * pulse * 2.5;
                 color += jetColor * transmittance * STEP_SIZE;
-                transmittance *= (1.0 - jetDensity * STEP_SIZE * 0.5);
+                transmittance *= (1.0 - jetDensity * STEP_SIZE * 0.3);
             }
         }
         rayPos += rayDir * STEP_SIZE;
@@ -126,39 +168,26 @@ void main() {
     
     float final_r = length(rayPos);
     if (final_r > 39.9 && showStars > 0.5) {
-        // Sample the 360 sky texture using the ray's FINAL direction, which was
-        // progressively bent by the gravity term in the loop above. This is what
-        // produces gravitational lensing: straight-line pixels on screen map to
-        // curved sky directions near the black hole, warping/duplicating stars
-        // and creating an Einstein-ring-like halo around the photon sphere.
         vec2 skyUV = dirToEquirect(normalize(rayDir));
         vec3 skyColor = texture(skybox, skyUV).rgb;
         color += skyColor * transmittance;
     }
     
-    color = color / (1.0 + color);
+    color = color / (1.0 + color); 
     color = pow(color, vec3(1.0 / 2.2));
     fragColor = vec4(color, 1.0);
 }
 """
 
 # --- Procedural 360 (equirectangular) Universe Skybox ---
-# Deep-field style: near-black background, small colorful smudged galaxies,
-# a scatter of fine pinpoint stars, and a handful of bright "hero" stars with
-# 8-point diffraction spikes (JWST deep-field look). Cached to disk so it's
-# only generated once.
 def generate_skybox(width=2048, height=1024, seed=42,
                      num_stars=8000, num_galaxies=260, num_bright_stars=45):
     rng = np.random.default_rng(seed)
 
-    # Deep black background with only a whisper of grain (no big nebula wash)
     haze = rng.random((height, width)).astype(np.float32) * 0.015
     img = np.stack([haze * 0.9, haze * 0.95, haze * 1.15], axis=-1)
 
     def stamp(cx, cy, rx, ry, angle, color, amp):
-        """Add a rotated elongated gaussian blob, computed only over its
-        local bounding box (not the whole image) and wrapped horizontally
-        so it tiles seamlessly at the longitude seam."""
         pad = int(max(rx, ry) * 4) + 2
         x0, x1 = int(cx - pad), int(cx + pad)
         y0, y1 = max(0, int(cy - pad)), min(height, int(cy + pad))
@@ -178,7 +207,6 @@ def generate_skybox(width=2048, height=1024, seed=42,
         img[yy, xw, 1] += glow * color[1]
         img[yy, xw, 2] += glow * color[2]
 
-    # --- Distant lensed galaxies: small colored elliptical smudges ---
     galaxy_colors = [
         (0.90, 0.55, 0.25), (0.85, 0.40, 0.20), (0.90, 0.75, 0.50),
         (0.55, 0.65, 0.90), (0.95, 0.90, 0.80), (0.75, 0.55, 0.75),
@@ -186,13 +214,12 @@ def generate_skybox(width=2048, height=1024, seed=42,
     for _ in range(num_galaxies):
         cx, cy = rng.uniform(0, width), rng.uniform(0, height)
         rx = rng.uniform(2.5, 10.0)
-        ry = rx * rng.uniform(0.35, 1.0)  # some stretched, like lensed arcs
+        ry = rx * rng.uniform(0.35, 1.0) 
         angle = rng.uniform(0, np.pi)
         color = np.array(galaxy_colors[rng.integers(len(galaxy_colors))]) * rng.uniform(0.6, 1.0)
         amp = rng.uniform(0.18, 0.5)
         stamp(cx, cy, rx, ry, angle, color, amp)
 
-    # --- Fine pinpoint stars (the bulk of the field) ---
     sx = rng.integers(0, width, num_stars)
     sy = rng.integers(0, height, num_stars)
     sb = rng.power(2.0, num_stars)
@@ -206,7 +233,6 @@ def generate_skybox(width=2048, height=1024, seed=42,
                 xx_, yy_ = (x + dx) % width, min(max(y + dy, 0), height - 1)
                 img[yy_, xx_] += col * 0.3
 
-    # --- Bright hero stars with 8-point diffraction spikes ---
     bx = rng.uniform(0, width, num_bright_stars)
     by = rng.uniform(0, height, num_bright_stars)
     for i in range(num_bright_stars):
@@ -214,17 +240,16 @@ def generate_skybox(width=2048, height=1024, seed=42,
         core_r = rng.uniform(1.6, 3.0)
         spike_len = rng.uniform(18, 55)
         color = (np.array([0.85, 0.9, 1.0]) if rng.random() > 0.3 else np.array([1.0, 0.85, 0.6]))
-        stamp(cx, cy, core_r * 2.2, core_r * 2.2, 0.0, color, 1.4)   # soft halo
-        stamp(cx, cy, core_r, core_r, 0.0, color, 2.2)               # bright core
-        stamp(cx, cy, spike_len, 0.6, 0.0, color, 0.9)                # + spike (horiz)
-        stamp(cx, cy, spike_len, 0.6, np.pi / 2, color, 0.9)          # + spike (vert)
-        stamp(cx, cy, spike_len * 0.55, 0.4, np.pi / 4, color, 0.5)   # x spike
-        stamp(cx, cy, spike_len * 0.55, 0.4, -np.pi / 4, color, 0.5)  # x spike
+        stamp(cx, cy, core_r * 2.2, core_r * 2.2, 0.0, color, 1.4)   
+        stamp(cx, cy, core_r, core_r, 0.0, color, 2.2)               
+        stamp(cx, cy, spike_len, 0.6, 0.0, color, 0.9)                
+        stamp(cx, cy, spike_len, 0.6, np.pi / 2, color, 0.9)          
+        stamp(cx, cy, spike_len * 0.55, 0.4, np.pi / 4, color, 0.5)   
+        stamp(cx, cy, spike_len * 0.55, 0.4, -np.pi / 4, color, 0.5)  
 
     img = np.clip(img, 0.0, 1.0)
     img = np.power(img, 1.0 / 1.9)
     return (img * 255).astype(np.uint8)
-
 
 skybox_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skybox_360.png")
 if not os.path.exists(skybox_path):
@@ -235,8 +260,8 @@ skybox_img = Image.open(skybox_path).convert("RGB").transpose(Image.FLIP_TOP_BOT
 skybox_texture = ctx.texture(skybox_img.size, 3, skybox_img.tobytes())
 skybox_texture.build_mipmaps()
 skybox_texture.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
-skybox_texture.repeat_x = True   # wraps around azimuth (longitude)
-skybox_texture.repeat_y = False  # clamps at poles (latitude)
+skybox_texture.repeat_x = True   
+skybox_texture.repeat_y = False  
 
 # --- Build Screen Geometry ---
 quad = ctx.buffer(np.array([-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0], dtype='f4'))
@@ -244,7 +269,7 @@ program = ctx.program(vertex_shader=vertex_shader, fragment_shader=fragment_shad
 vao = ctx.simple_vertex_array(program, quad, 'in_vert')
 
 program['resolution'].value = (WIDTH, HEIGHT)
-program['skybox'].value = 0  # bound to texture unit 0
+program['skybox'].value = 0  
 
 def update_camera():
     global cam_radius, cam_theta, cam_phi
@@ -268,7 +293,8 @@ print("Left Click + Drag : Rotate Camera")
 print("Mouse Wheel       : Zoom In / Out")
 print("Up / Down Arrows  : Increase / Decrease Mass")
 print("'J' Key           : Toggle Relativistic Jets")
-print("'S' Key           : Toggle Background Stars\n")
+print("'S' Key           : Toggle Background Stars")
+print("'F' Key           : Toggle Fullscreen\n")
 
 running = True
 while running:
@@ -276,6 +302,14 @@ while running:
         if event.type == pygame.QUIT:
             running = False
             
+        # Catch window resizing events
+        elif event.type == pygame.VIDEORESIZE:
+            if not is_fullscreen:
+                WIDTH, HEIGHT = event.w, event.h
+                # Update ModernGL viewport and Shader uniform so it doesn't stretch
+                ctx.viewport = (0, 0, WIDTH, HEIGHT)
+                program['resolution'].value = (WIDTH, HEIGHT)
+
         elif event.type == pygame.MOUSEBUTTONDOWN:
             if event.button == 1: 
                 is_dragging = True
@@ -306,6 +340,16 @@ while running:
                 jets_active = 0.0 if jets_active == 1.0 else 1.0
             elif event.key == pygame.K_s:
                 stars_active = 0.0 if stars_active == 1.0 else 1.0
+            elif event.key == pygame.K_f:
+                # Toggle fullscreen
+                is_fullscreen = not is_fullscreen
+                pygame.display.toggle_fullscreen()
+                
+                # Fetch the new native screen resolution after toggling
+                info = pygame.display.Info()
+                WIDTH, HEIGHT = info.current_w, info.current_h
+                ctx.viewport = (0, 0, WIDTH, HEIGHT)
+                program['resolution'].value = (WIDTH, HEIGHT)
 
     # Update Uniforms
     update_camera()
